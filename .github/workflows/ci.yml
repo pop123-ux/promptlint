@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run existing rule tests
+        run: python tests/test_rules.py
+      - name: Run configuration and CLI tests
+        run: python -m unittest discover -s tests -p test_cli.py
+      - name: Install package and verify entry point
+        run: |
+          python -m pip install .
+          promptlint --version
+          promptlint --list-rules --format json
