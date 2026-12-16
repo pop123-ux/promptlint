@@ -7,30 +7,12 @@ the goal is to flag the mistakes that actually ship, not to nag.
 
 import re
 from collections import namedtuple
+from dataclasses import dataclass, replace
+from typing import Callable, Iterable
+
+from .config import Config, DEFAULT_MAX_PROMPT_LENGTH
 
 Finding = namedtuple("Finding", "line col code severity message")
-
-# code -> (severity, message)
-RULES = {
-    "PL001": ("warning",
-              "Untrusted input is interpolated into a prompt — delimit or validate it "
-              "to reduce prompt-injection risk."),
-    "PL002": ("warning",
-              "LLM call has no token limit (max_tokens) — set one to cap cost and "
-              "runaway output."),
-    "PL003": ("error",
-              "Hardcoded API key/secret — move it to an environment variable."),
-    "PL004": ("warning",
-              "Long prompt has no output-format instruction — tell the model the "
-              "expected format (JSON/schema/structure)."),
-    "PL005": ("info",
-              "Hardcoded model id — centralize it in config so models are easy to swap."),
-    "PL006": ("info",
-              "messages[] has a user role but no system role — add a system message "
-              "to anchor behavior."),
-}
-
-DEFAULT_MAX_PROMPT_LENGTH = 200
 
 _PROMPT_KW = re.compile(
     r"(?i)\b(system_prompt|system|user_prompt|prompt|instructions?|messages|content|template|query)\b"
@@ -101,51 +83,98 @@ def _is_disabled(line_text, code):
     return code.upper() in {c.strip().upper() for c in m.group(1).split(",")}
 
 
-def lint_text(text, max_prompt_length=DEFAULT_MAX_PROMPT_LENGTH):
-    """Return a list of Findings for a single file's text."""
+@dataclass(frozen=True)
+class Rule:
+    """A rule's metadata and detector, which yields one-based line numbers."""
+
+    code: str
+    description: str
+    severity: str
+    check: Callable[[str, Config], Iterable[int]]
+
+    def __post_init__(self):
+        if self.severity not in {"error", "warning", "info"}:
+            raise ValueError(f"Unknown severity: {self.severity}")
+
+
+def _check_untrusted(text, config):
+    for i, line in enumerate(text.splitlines(), 1):
+        if _PROMPT_KW.search(line) and (
+            (_FSTRING.search(line) and _INTERP_UNTRUSTED.search(line))
+            or _CONCAT_UNTRUSTED.search(line)
+        ):
+            yield i
+
+
+def _check_token_limit(text, config):
+    for match in _LLM_CALL.finditer(text):
+        if not _MAX_TOKENS.search(text[match.start():match.start() + 600]):
+            yield _line_of(text, match.start())
+
+
+def _check_secret(text, config):
+    for i, line in enumerate(text.splitlines(), 1):
+        if _SECRET.search(line):
+            yield i
+
+
+def _check_long_prompt(text, config):
+    for match in _TRIPLE_STRING.finditer(text):
+        s = match.group(1) if match.group(1) is not None else match.group(2)
+        if (s and len(s) >= config.max_prompt_length
+                and _PROMPTY_WORDS.search(s) and not _FORMAT_KW.search(s)):
+            yield _line_of(text, match.start())
+
+
+def _check_model(text, config):
+    for i, line in enumerate(text.splitlines(), 1):
+        if _MODEL_LITERAL.search(line):
+            yield i
+
+
+def _check_system_role(text, config):
+    for match in _MESSAGES_ARRAY.finditer(text):
+        window = text[match.start():match.start() + 800]
+        if _ROLE_USER.search(window) and not _ROLE_SYSTEM.search(window):
+            yield _line_of(text, match.start())
+
+
+RULES = {
+    rule.code: rule for rule in (
+        Rule("PL001",
+             "Untrusted input is interpolated into a prompt — delimit or validate it "
+             "to reduce prompt-injection risk.", "warning", _check_untrusted),
+        Rule("PL002",
+             "LLM call has no token limit (max_tokens) — set one to cap cost and "
+             "runaway output.", "warning", _check_token_limit),
+        Rule("PL003",
+             "Hardcoded API key/secret — move it to an environment variable.",
+             "error", _check_secret),
+        Rule("PL004",
+             "Long prompt has no output-format instruction — tell the model the "
+             "expected format (JSON/schema/structure).", "warning", _check_long_prompt),
+        Rule("PL005",
+             "Hardcoded model id — centralize it in config so models are easy to swap.",
+             "info", _check_model),
+        Rule("PL006",
+             "messages[] has a user role but no system role — add a system message "
+             "to anchor behavior.", "info", _check_system_role),
+    )
+}
+
+
+def lint_text(text, max_prompt_length=None, *, config=None):
+    """Return findings sorted by line/code; explicit threshold overrides config."""
+    config = Config() if config is None else config
+    if max_prompt_length is not None:
+        config = replace(config, max_prompt_length=max_prompt_length)
     lines = text.splitlines()
     findings = []
-
-    def add(line, code):
-        if 0 <= line - 1 < len(lines) and _is_disabled(lines[line - 1], code):
-            return
-        severity, message = RULES[code]
-        findings.append(Finding(line, 1, code, severity, message))
-
-    # --- line-based rules ---
-    for i, ln in enumerate(lines, start=1):
-        # PL003: hardcoded secret
-        if _SECRET.search(ln):
-            add(i, "PL003")
-        # PL001: untrusted input interpolated/concatenated into a prompt.
-        # Brace interpolation only counts inside an actual f-string (not a dict literal).
-        has_fstring = _FSTRING.search(ln) is not None
-        if _PROMPT_KW.search(ln) and (
-            (has_fstring and _INTERP_UNTRUSTED.search(ln)) or _CONCAT_UNTRUSTED.search(ln)
-        ):
-            add(i, "PL001")
-        # PL005: hardcoded model id
-        if _MODEL_LITERAL.search(ln):
-            add(i, "PL005")
-
-    # --- block / multiline rules ---
-    # PL002: LLM call without a token limit
-    for m in _LLM_CALL.finditer(text):
-        window = text[m.start():m.start() + 600]
-        if not _MAX_TOKENS.search(window):
-            add(_line_of(text, m.start()), "PL002")
-
-    # PL006: messages[] with a user role but no system role
-    for m in _MESSAGES_ARRAY.finditer(text):
-        window = text[m.start():m.start() + 800]
-        if _ROLE_USER.search(window) and not _ROLE_SYSTEM.search(window):
-            add(_line_of(text, m.start()), "PL006")
-
-    # PL004: long prompt (triple-quoted) with no output-format instruction
-    for m in _TRIPLE_STRING.finditer(text):
-        s = m.group(1) if m.group(1) is not None else m.group(2)
-        if s and len(s) >= max_prompt_length and _PROMPTY_WORDS.search(s) and not _FORMAT_KW.search(s):
-            add(_line_of(text, m.start()), "PL004")
-
-    findings.sort(key=lambda f: (f.line, f.code))
-    return findings
+    for rule in RULES.values():
+        if rule.code in config.disable:
+            continue
+        for line in rule.check(text, config):
+            if 1 <= line <= len(lines) and not _is_disabled(lines[line - 1], rule.code):
+                findings.append(Finding(line, 1, rule.code, rule.severity,
+                                        rule.description))
+    return sorted(findings, key=lambda f: (f.line, f.code))

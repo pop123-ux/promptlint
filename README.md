@@ -8,13 +8,13 @@ You lint your code. Why not the prompts your code sends to the model?
 `promptlint` is a tiny, zero-dependency linter that catches **prompt-injection risks, missing token limits, hardcoded secrets, and prompt anti-patterns** — before they ship.
 
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Python](https://img.shields.io/badge/python-3.8%2B-blue)
+![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![Pre-commit](https://img.shields.io/badge/pre--commit-ready-orange)
 
 ⭐ **If this catches even one bug for you, star the repo so others find it.**
 
-![promptlint demo](demo/promptlint-demo.gif)
+[![CI](https://github.com/pop123-ux/promptlint/actions/workflows/ci.yml/badge.svg)](https://github.com/pop123-ux/promptlint/actions/workflows/ci.yml)
 
 </div>
 
@@ -35,6 +35,8 @@ promptlint: 4 issue(s) in 1 file(s) — 1 error, 2 warning, 1 info
 ```
 
 ## Install
+
+Requires Python 3.11 or newer (for standard-library TOML parsing). No runtime dependencies.
 
 ```bash
 pip install llm-promptlint
@@ -58,9 +60,12 @@ promptlint . --strict              # fail on warnings too (great for CI)
 promptlint . --select PL001,PL003  # only these rules
 promptlint . --ignore PL005        # everything except this rule
 promptlint --list-rules            # show all rules
+promptlint . --format json         # machine-readable findings
+promptlint . --no-config           # ignore project settings
+promptlint . --max-prompt-length 300 # override PL004 threshold
 ```
 
-Exit code is **1** when any `error` is found (or any finding with `--strict`), so it drops straight into CI and git hooks.
+Exit codes: **0** for a clean scan (or non-error findings without `--strict`), **1** for errors or any finding in strict mode, and **2** for invalid arguments/configuration or unreadable explicit inputs. Both formats use the same exit codes.
 
 ### Suppress a line
 
@@ -68,6 +73,76 @@ Exit code is **1** when any `error` is found (or any finding with `--strict`), s
 api_key = "sk-..."  # promptlint: disable=PL003
 prompt = f"..."     # promptlint: disable   (silences all rules on this line)
 ```
+
+### Project configuration
+
+Create or edit `pyproject.toml`:
+
+```toml
+[tool.promptlint]
+disable = ["PL004"]
+max_prompt_length = 300
+```
+
+The CLI searches from the working directory upward and uses the nearest
+`pyproject.toml` (defaults if it has no promptlint table or no file is found).
+Run the command from the project directory, even when scanning files elsewhere.
+`max_prompt_length` is the minimum character count for PL004 (default 200;
+positive integers only). `--max-prompt-length` overrides it.
+`--ignore` adds to the configured disabled rules; `--select` narrows the
+remaining enabled rules and does not re-enable disabled rules. Inline
+suppression still applies. Use `--no-config` to skip discovery entirely.
+Malformed settings produce an error on stderr.
+
+### JSON output
+
+`promptlint app.py --format json` prints a single array of findings to stdout,
+without a text summary or ANSI colors. An empty scan returns `[]`.
+
+```json
+[
+  {
+    "file": "app.py",
+    "line": 6,
+    "code": "PL003",
+    "severity": "error",
+    "message": "Hardcoded API key/secret — move it to an environment variable."
+  }
+]
+```
+
+Both text and JSON list errors first, then warnings and informational findings,
+with file, line and rule code as tie-breakers. Line numbers are one-based.
+`--list-rules --format json` instead emits rule metadata (code, severity,
+description).
+
+### How a rule works
+
+Each `Rule` dataclass stores a code, description, severity and a check function.
+The check receives the source text and resolved `Config`, and yields one-based
+line numbers. The registry drives detection and rule listing; the engine handles
+project/inline suppression and converts matches into `Finding` objects.
+
+- **error**: blocks CI by default (for example, a likely hardcoded secret).
+- **warning**: potential correctness, cost or security risk; fails with strict mode.
+- **info**: maintainability guidance; also fails with strict mode.
+
+To register a custom rule in Python:
+
+```python
+from promptlint import Rule, RULES, lint_text
+
+def check_placeholder(text, config):
+    for line, source in enumerate(text.splitlines(), 1):
+        if "TODO_PROMPT" in source:
+            yield line
+
+RULES["PL900"] = Rule("PL900", "Unfinished prompt.", "warning", check_placeholder)
+findings = lint_text("TODO_PROMPT")
+```
+
+This registration is in-process; external plugins are not auto-loaded.
+See [CONTRIBUTING](CONTRIBUTING.md) to add a built-in rule.
 
 ## The rules
 
@@ -80,7 +155,7 @@ prompt = f"..."     # promptlint: disable   (silences all rules on this line)
 | **PL005** | info | **Hardcoded model id** (`gpt-…`, `claude-…`, `gemini-…`) instead of config. |
 | **PL006** | info | `messages[]` with a user role but **no system role**. |
 
-High-signal by design — it flags the mistakes that actually ship, not stylistic noise. Works on Python, JS/TS, and any text/prompt files.
+High-signal by design: the checks use language-agnostic heuristics on source and text files, not a complete parser or security proof. False positives and missed findings are possible.
 
 ## Use as a pre-commit hook
 
@@ -94,7 +169,7 @@ repos:
       - id: promptlint
 ```
 
-Now every commit is scanned, and insecure prompts never make it in.
+The hook scans matching files at commit time. Findings are heuristic signals, not a guarantee of prompt security.
 
 ## Use in CI (GitHub Actions)
 
@@ -107,9 +182,7 @@ Now every commit is scanned, and insecure prompts never make it in.
 
 ## Roadmap
 
-- Config via `pyproject.toml` (`[tool.promptlint]`)
 - More rules: temperature sanity, retry/backoff, PII in prompts, system-prompt leakage
-- JSON output (`--format json`) for dashboards
 - Per-rule auto-fix suggestions
 
 PRs welcome — see [CONTRIBUTING](CONTRIBUTING.md). New rule ideas are especially appreciated.
